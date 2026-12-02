@@ -5,6 +5,7 @@
 #include "spinlock.h"
 #include "proc.h"
 #include "defs.h"
+#include "pinfo.h"
 
 struct cpu cpus[NCPU];
 
@@ -14,6 +15,13 @@ struct proc *initproc;
 
 int nextpid = 1;
 struct spinlock pid_lock;
+
+// MLFQ scheduler configuration.
+#define MLFQ_LEVELS 4
+
+static const int mlfq_slices[MLFQ_LEVELS] = {1, 2, 4, 8};
+static int mlfq_cursor[MLFQ_LEVELS] = {-1, -1, -1, -1};
+static struct spinlock mlfq_lock;
 
 extern void forkret(void);
 static void freeproc(struct proc *p);
@@ -50,6 +58,7 @@ procinit(void)
   struct proc *p;
 
   initlock(&pid_lock, "nextpid");
+  initlock(&mlfq_lock, "mlfq");
   initlock(&wait_lock, "wait_lock");
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
@@ -125,6 +134,13 @@ found:
   p->pid = allocpid();
   p->state = USED;
 
+  // Initialize scheduling statistics.
+  p->runticks = 0;
+  p->nsched = 0;
+  p->ctime = ticks;
+  p->level = 0;
+  p->usedticks = 0;
+
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
     freeproc(p);
@@ -163,6 +179,11 @@ freeproc(struct proc *p)
   p->pagetable = 0;
   p->sz = 0;
   p->pid = 0;
+  p->runticks = 0;
+  p->nsched = 0;
+  p->ctime = 0;
+  p->level = 0;
+  p->usedticks = 0;
   p->name[0] = 0;
   p->chan = 0;
   p->killed = 0;
@@ -432,41 +453,133 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
+
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
-    int found = 0;
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
-        p->state = RUNNING;
-        c->proc = p;
-        swtch(&c->context, &p->context);
+    struct proc *chosen = 0;
 
-        // Don't re-enable interrupts on release.
-        mycpu()->intena = 0;
+    // Serialize scheduler selection and cursor updates.
+    acquire(&mlfq_lock);
 
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
-        c->proc = 0;
-        found = 1;
+    // Search highest priority first.
+    for (int level = 0;
+         level < MLFQ_LEVELS && chosen == 0;
+         level++) {
+
+      int start = (mlfq_cursor[level] + 1) % NPROC;
+
+      // Round-robin within this priority level.
+      for (int offset = 0; offset < NPROC; offset++) {
+        int index = (start + offset) % NPROC;
+        p = &proc[index];
+
+        acquire(&p->lock);
+
+        if (p->state == RUNNABLE && p->level == level) {
+          mlfq_cursor[level] = index;
+
+          p->state = RUNNING;
+          p->nsched++;
+          chosen = p;
+          break;
+        }
+
+        release(&p->lock);
       }
-      release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+
+    // Never hold the scheduler lock across swtch().
+    release(&mlfq_lock);
+
+    if (chosen != 0) {
+      c->proc = chosen;
+
+      swtch(&c->context, &chosen->context);
+
+      mycpu()->intena = 0;
+      c->proc = 0;
+
+      release(&chosen->lock);
+    } else {
       asm volatile("wfi");
     }
   }
+}
+
+// Charge a timer tick and determine whether to yield.
+int
+mlfq_tick(struct proc *p)
+{
+  int level;
+  int should_yield = 0;
+
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+
+  if (p->state != RUNNING) {
+    release(&p->lock);
+    return 0;
+  }
+
+  p->runticks++;
+  p->usedticks++;
+
+  level = p->level;
+
+  // Demote when the current time slice is exhausted.
+  if (p->usedticks >= mlfq_slices[level]) {
+    if (p->level < MLFQ_LEVELS - 1)
+      p->level++;
+
+    p->usedticks = 0;
+    should_yield = 1;
+  }
+
+  release(&p->lock);
+
+  if (should_yield)
+    return 1;
+
+  // Check whether a higher-priority process is runnable.
+  // Do not hold the current process lock during this scan.
+  for (struct proc *q = proc; q < &proc[NPROC]; q++) {
+    acquire(&q->lock);
+
+    int higher = q->state == RUNNABLE &&
+                 q->level < level;
+
+    release(&q->lock);
+
+    if (higher)
+      return 1;
+  }
+
+  return 0;
+}
+
+// Periodically reset process priorities to prevent starvation.
+void
+mlfq_boost(void)
+{
+  // Keep priority boosting and scheduler selection serialized.
+  acquire(&mlfq_lock);
+
+  for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state != UNUSED) {
+      p->level = 0;
+      p->usedticks = 0;
+    }
+
+    release(&p->lock);
+  }
+
+  release(&mlfq_lock);
 }
 
 // Switch to scheduler.  Must hold only p->lock
@@ -700,4 +813,50 @@ procdump(void)
     printk("%d %s %s", p->pid, state, p->name);
     printk("\n");
   }
+}
+
+
+// Copy process scheduling information to user space.
+int
+getpinfo(uint64 buf, int max)
+{
+  struct proc *p;
+  struct proc *caller = myproc();
+  int count = 0;
+
+  if (max < 0)
+    return -1;
+
+  for (p = proc; p < &proc[NPROC] && count < max; p++) {
+    struct pinfo info;
+
+    acquire(&p->lock);
+
+    if (p->state == UNUSED) {
+      release(&p->lock);
+      continue;
+    }
+
+    memset(&info, 0, sizeof(info));
+
+    info.pid = p->pid;
+    info.state = p->state;
+    info.level = p->level;
+    info.runticks = p->runticks;
+    info.nsched = p->nsched;
+    info.ctime = p->ctime;
+
+    safestrcpy(info.name, p->name, sizeof(info.name));
+
+    release(&p->lock);
+
+    if (copyout(caller->pagetable, caller->sz,
+                buf + (uint64)count * sizeof(info),
+                (char *)&info, sizeof(info)) < 0)
+      return -1;
+
+    count++;
+  }
+
+  return count;
 }
